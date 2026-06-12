@@ -1,0 +1,286 @@
+import cv2
+import numpy as np
+import os
+import json
+import time
+from datetime import datetime
+
+def get_shape_name(contour):
+    shape = "Unknown"
+    peri = cv2.arcLength(contour, True)
+    approx = cv2.approxPolyDP(contour, 0.04 * peri, True)
+    vertices = len(approx)
+
+    if vertices == 3: shape = "TRIANGLE"
+    elif vertices == 4:
+        x, y, w, h = cv2.boundingRect(approx)
+        aspect_ratio = float(w) / float(h)
+        if 0.95 <= aspect_ratio <= 1.05: shape = "SQUARE"
+        else: shape = "RECTANGLE"
+    elif vertices == 5: shape = "PENTAGON"
+    else: shape = "CIRCLE/POLY"
+    return shape
+
+def draw_hud_corners(img, x, y, w, h, color, length=20, thickness=2):
+    # ใช้ cv2.LINE_AA เพื่อให้เส้นโค้งและมุมดูเรียบเนียนไม่หยัก
+    cv2.line(img, (x, y), (x + length, y), color, thickness, cv2.LINE_AA)
+    cv2.line(img, (x, y), (x, y + length), color, thickness, cv2.LINE_AA)
+    cv2.line(img, (x + w, y), (x + w - length, y), color, thickness, cv2.LINE_AA)
+    cv2.line(img, (x + w, y), (x + w, y + length), color, thickness, cv2.LINE_AA)
+    cv2.line(img, (x, y + h), (x + length, y + h), color, thickness, cv2.LINE_AA)
+    cv2.line(img, (x, y + h), (x, y + h - length), color, thickness, cv2.LINE_AA)
+    cv2.line(img, (x + w, y + h), (x + w - length, y + h), color, thickness, cv2.LINE_AA)
+    cv2.line(img, (x + w, y + h), (x + w, y + h - length), color, thickness, cv2.LINE_AA)
+
+def auto_calibrate(device_num=0):
+    print("="*60)
+    print("   [O] VISION CORE : ROBOTICS AUTONOMY ACTIVATED [O]")
+    print("="*60)
+
+    cap = cv2.VideoCapture(device_num)
+    if not cap.isOpened():
+        print(f"[ERROR] Camera {device_num} not accessible.")
+        return
+
+    # Using 1280x720 for standard layout
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+    cv2.namedWindow("VISION CORE", cv2.WINDOW_NORMAL)
+    cv2.resizeWindow("VISION CORE", 1280, 720)
+
+    # UI Colors (BGR format in OpenCV)
+    COLOR_CYAN = (255, 255, 0)      # #00ffff
+    COLOR_GREEN = (102, 255, 0)     # #00ff66
+    COLOR_ORANGE = (0, 140, 255)    # #ff8c00
+    COLOR_BG_MAIN = (15, 15, 15)    # #0f0f0f
+    COLOR_BG_FOOTER = (20, 20, 20)  # #141414
+    COLOR_WHITE = (255, 255, 255)
+    COLOR_GRAY = (140, 140, 140)
+
+    font_bold = cv2.FONT_HERSHEY_DUPLEX
+    font_mono = cv2.FONT_HERSHEY_SIMPLEX
+    font_small = cv2.FONT_HERSHEY_SIMPLEX
+
+    MIN_OBJECT_AREA = 800
+
+    config_file = os.path.join(os.path.dirname(__file__), "color_config.json")
+    tuned_hsv_lower = np.array([95, 67, 0], dtype=np.uint8)
+    tuned_hsv_upper = np.array([149, 255, 255], dtype=np.uint8)
+    
+    if os.path.exists(config_file):
+        try:
+            with open(config_file, "r") as f:
+                data = json.load(f)
+                tuned_hsv_lower = np.array(data.get("HSV_LOWER", [95, 67, 0]), dtype=np.uint8)
+                tuned_hsv_upper = np.array(data.get("HSV_UPPER", [149, 255, 255]), dtype=np.uint8)
+        except Exception as e:
+            print("[WARNING] Could not load config:", e)
+
+    global_hsv = None
+    drawing = False
+    ix, iy, fx, fy = -1, -1, -1, -1
+    mouse_selecting = False
+
+    def draw_roi_mouse(event, x, y, flags, param):
+        nonlocal drawing, ix, iy, fx, fy, mouse_selecting, tuned_hsv_lower, tuned_hsv_upper, global_hsv
+        if event == cv2.EVENT_LBUTTONDOWN:
+            drawing = True
+            mouse_selecting = True
+            ix, iy, fx, fy = x, y, x, y
+        elif event == cv2.EVENT_MOUSEMOVE and drawing:
+            fx, fy = x, y
+        elif event == cv2.EVENT_LBUTTONUP:
+            drawing = False
+            fx, fy = x, y
+            mouse_selecting = False
+            
+            x_min, x_max = min(ix, fx), max(ix, fx)
+            y_min, y_max = min(iy, fy), max(iy, fy)
+            
+            if x_max - x_min > 5 and y_max - y_min > 5 and global_hsv is not None:
+                selected_hsv = global_hsv[y_min:y_max, x_min:x_max]
+                h_min_val = max(0, int(np.min(selected_hsv[:,:,0])) - 5)
+                s_min_val = max(0, int(np.min(selected_hsv[:,:,1])) - 40)
+                v_min_val = max(0, int(np.min(selected_hsv[:,:,2])) - 40)
+                h_max_val = min(179, int(np.max(selected_hsv[:,:,0])) + 5)
+                s_max_val = min(255, int(np.max(selected_hsv[:,:,1])) + 40)
+                v_max_val = min(255, int(np.max(selected_hsv[:,:,2])) + 40)
+                
+                tuned_hsv_lower = np.array([h_min_val, s_min_val, v_min_val], dtype=np.uint8)
+                tuned_hsv_upper = np.array([h_max_val, s_max_val, v_max_val], dtype=np.uint8)
+                print(f"[CALIBRATED] Lower: {tuned_hsv_lower}, Upper: {tuned_hsv_upper}")
+
+    cv2.setMouseCallback("VISION CORE", draw_roi_mouse)
+    kernel = np.ones((5, 5), np.uint8)
+    
+    prev_time = time.time()
+
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret: break
+            
+            # FPS Calculation
+            curr_time = time.time()
+            fps = 1 / (curr_time - prev_time) if (curr_time - prev_time) > 0 else 0
+            prev_time = curr_time
+            
+            # Ensure frame size matching
+            frame = cv2.resize(frame, (1280, 720))
+            display_frame = frame.copy()
+            
+            blurred_frame = cv2.GaussianBlur(frame, (7, 7), 0)
+            global_hsv = cv2.cvtColor(blurred_frame, cv2.COLOR_BGR2HSV)
+            
+            mask = cv2.inRange(global_hsv, tuned_hsv_lower, tuned_hsv_upper)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+            
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            detected_objects_count = 0
+            
+            if contours:
+                for contour in contours:
+                    if cv2.contourArea(contour) > MIN_OBJECT_AREA:
+                        detected_objects_count += 1
+                        detected_shape = get_shape_name(contour)
+                        
+                        x, y, w, h = cv2.boundingRect(contour)
+                        color_active = COLOR_GREEN
+                        
+                        # Draw inner bounding box
+                        cv2.rectangle(display_frame, (x, y), (x+w, y+h), (102, 255, 0, 100), 1, cv2.LINE_AA)
+                        # Draw targeting brackets
+                        draw_hud_corners(display_frame, x-10, y-10, w+20, h+20, color_active, length=25, thickness=2)
+                        
+                        M = cv2.moments(contour)
+                        if M["m00"] > 0:
+                            cx, cy = int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])
+                            
+                            # Crosshair center
+                            cv2.line(display_frame, (cx-10, cy), (cx+10, cy), color_active, 2, cv2.LINE_AA)
+                            cv2.line(display_frame, (cx, cy-10), (cx, cy+10), color_active, 2, cv2.LINE_AA)
+                            
+                            # Label Box
+                            label = f" {detected_shape} // ID:{detected_objects_count:03d}"
+                            (tw, th), _ = cv2.getTextSize(label, font_small, 0.4, 1)
+                            cv2.rectangle(display_frame, (x-10, y-35), (x-10+tw+10, y-35+th+15), color_active, -1)
+                            cv2.putText(display_frame, label, (x-5, y-20), font_small, 0.4, (0,0,0), 1, cv2.LINE_AA)
+                            
+                            # Line connecting
+                            cv2.line(display_frame, (x-10+tw, y-30), (cx, cy), color_active, 1, cv2.LINE_AA)
+
+            # ==========================================
+            # FRONTEND DESIGN: ELEGANT DARK HUD
+            # ==========================================
+            
+            # 1. Base Panel Overlay (Alpha blending)
+            overlay = display_frame.copy()
+            
+            # Left Panel Background (Width 360)
+            cv2.rectangle(overlay, (0, 0), (360, 720), COLOR_BG_MAIN, -1)
+            # Bottom Panel Background (Height 64)
+            cv2.rectangle(overlay, (0, 656), (1280, 720), COLOR_BG_FOOTER, -1)
+            
+            # Blend panels
+            alpha = 0.95
+            mask_panels = np.zeros((720, 1280), dtype=np.uint8)
+            cv2.rectangle(mask_panels, (0, 0), (360, 720), 255, -1)
+            cv2.rectangle(mask_panels, (0, 656), (1280, 720), 255, -1)
+            
+            idx = mask_panels == 255
+            display_frame[idx] = cv2.addWeighted(display_frame, 1 - alpha, overlay, alpha, 0)[idx]
+
+            # 2. Borders and Accents
+            cv2.line(display_frame, (360, 0), (360, 720), (100, 100, 0), 1, cv2.LINE_AA)
+            cv2.line(display_frame, (0, 656), (1280, 656), (100, 100, 0), 1, cv2.LINE_AA)
+
+            # 3. Left Panel Typography
+            # Header
+            cv2.putText(display_frame, "VISION CORE", (30, 60), font_bold, 1.0, COLOR_CYAN, 2, cv2.LINE_AA)
+            cv2.putText(display_frame, "V2.0.4 // ROBOTICS AUTONOMY", (30, 85), font_mono, 0.35, (200, 200, 0), 1, cv2.LINE_AA)
+            cv2.line(display_frame, (30, 105), (330, 105), (100, 100, 0), 1, cv2.LINE_AA)
+
+            # System Time
+            now = datetime.now().strftime("%H:%M:%S:%f")[:-3]
+            cv2.putText(display_frame, "SYSTEM TIME", (30, 145), font_mono, 0.4, COLOR_GRAY, 1, cv2.LINE_AA)
+            cv2.putText(display_frame, now, (200, 145), font_mono, 0.4, COLOR_CYAN, 1, cv2.LINE_AA)
+
+            # Target Status
+            cv2.putText(display_frame, "TARGET STATUS", (30, 175), font_mono, 0.4, COLOR_GRAY, 1, cv2.LINE_AA)
+            if detected_objects_count > 0:
+                cv2.putText(display_frame, "LOCKED", (200, 175), font_bold, 0.5, COLOR_GREEN, 1, cv2.LINE_AA)
+                box_color = COLOR_GREEN
+            else:
+                cv2.putText(display_frame, "SCANNING", (200, 175), font_bold, 0.5, COLOR_ORANGE, 1, cv2.LINE_AA)
+                box_color = COLOR_ORANGE
+
+            # Detection Metrics Box
+            cv2.rectangle(display_frame, (30, 205), (330, 285), (box_color[0]//6, box_color[1]//6, box_color[2]//6), -1)
+            cv2.rectangle(display_frame, (30, 205), (330, 285), (box_color[0]//2, box_color[1]//2, box_color[2]//2), 1, cv2.LINE_AA)
+            cv2.putText(display_frame, "DETECTION METRICS", (45, 225), font_mono, 0.35, box_color, 1, cv2.LINE_AA)
+            cv2.putText(display_frame, f"{detected_objects_count:02d}", (45, 270), font_bold, 1.4, box_color, 2, cv2.LINE_AA)
+            cv2.putText(display_frame, "OBJECTS FOUND", (115, 260), font_mono, 0.4, COLOR_WHITE, 1, cv2.LINE_AA)
+
+            # Bar indicator
+            for i in range(8):
+                b_color = box_color if i < detected_objects_count * 2 else (50, 50, 50)
+                cv2.rectangle(display_frame, (45 + i*16, 300), (57 + i*16, 310), b_color, -1)
+
+            # Calibration
+            cv2.putText(display_frame, "COLOR CALIBRATION", (30, 360), font_bold, 0.45, COLOR_CYAN, 1, cv2.LINE_AA)
+            cv2.line(display_frame, (230, 355), (330, 355), (100, 100, 0), 1, cv2.LINE_AA)
+
+            cv2.putText(display_frame, "LOWER HSV", (30, 400), font_mono, 0.35, COLOR_GRAY, 1, cv2.LINE_AA)
+            cv2.putText(display_frame, str(tuned_hsv_lower.tolist()), (160, 400), font_mono, 0.4, COLOR_CYAN, 1, cv2.LINE_AA)
+            cv2.line(display_frame, (30, 415), (330, 415), (50, 50, 50), 2, cv2.LINE_AA)
+            cv2.line(display_frame, (30, 415), (int(30 + 300*(tuned_hsv_lower[0]/179)), 415), (100, 100, 0), 2, cv2.LINE_AA)
+
+            cv2.putText(display_frame, "UPPER HSV", (30, 455), font_mono, 0.35, COLOR_GRAY, 1, cv2.LINE_AA)
+            cv2.putText(display_frame, str(tuned_hsv_upper.tolist()), (160, 455), font_mono, 0.4, COLOR_CYAN, 1, cv2.LINE_AA)
+            cv2.line(display_frame, (30, 470), (330, 470), (50, 50, 50), 2, cv2.LINE_AA)
+            cv2.line(display_frame, (30, 470), (int(30 + 300*(tuned_hsv_upper[0]/179)), 470), (100, 100, 0), 2, cv2.LINE_AA)
+
+            # System Performance (แทนที่ TEMP)
+            cv2.rectangle(display_frame, (30, 560), (330, 620), (30, 30, 30), 1, cv2.LINE_AA)
+            cv2.putText(display_frame, "SYSTEM PERFORMANCE", (45, 580), font_mono, 0.35, COLOR_GRAY, 1, cv2.LINE_AA)
+            
+            fps_text = f"{fps:.1f} FPS"
+            latency = (1/fps)*1000 if fps > 0 else 0
+            latency_text = f"{latency:.1f} ms"
+            
+            cv2.putText(display_frame, fps_text, (45, 605), font_mono, 0.6, COLOR_WHITE, 1, cv2.LINE_AA)
+            cv2.putText(display_frame, "LATENCY:", (170, 605), font_mono, 0.4, COLOR_GRAY, 1, cv2.LINE_AA)
+            cv2.putText(display_frame, latency_text, (245, 605), font_mono, 0.5, COLOR_CYAN, 1, cv2.LINE_AA)
+
+            # 4. Footer Panel Typography
+            cv2.putText(display_frame, "TERMINAL", (390, 695), font_mono, 0.35, COLOR_GRAY, 1, cv2.LINE_AA)
+            cv2.putText(display_frame, "COMMAND TERMINAL READY. WAITING FOR INPUT...", (480, 695), font_bold, 0.4, COLOR_GREEN, 1, cv2.LINE_AA)
+
+            footer_commands = "[DRAG] SELECT TARGET     [S] SAVE CONFIG     [Q] SYSTEM EXIT"
+            cv2.putText(display_frame, footer_commands, (800, 695), font_mono, 0.35, COLOR_GRAY, 1, cv2.LINE_AA)
+
+            # Manual Selection Visual
+            if drawing or mouse_selecting:
+                draw_hud_corners(display_frame, ix, iy, fx-ix, fy-iy, COLOR_ORANGE, length=15, thickness=2)
+                cv2.rectangle(display_frame, (ix, iy), (fx, fy), (0, 140, 255), 1, cv2.LINE_AA)
+                cv2.putText(display_frame, "MANUAL OVERRIDE", (ix, iy - 10), font_small, 0.4, COLOR_ORANGE, 1, cv2.LINE_AA)
+                
+            cv2.imshow("VISION CORE", display_frame)
+            
+            key = cv2.waitKey(10) & 0xFF
+            if key == ord('q'): break
+            elif key == ord('s'):
+                with open(config_file, "w") as f:
+                    json.dump({"HSV_LOWER": tuned_hsv_lower.tolist(), "HSV_UPPER": tuned_hsv_upper.tolist()}, f, indent=4)
+                print(f"[SUCCESS] Configuration Saved to {config_file}")
+
+    except Exception as e:
+        print(f"[CRITICAL ERROR] {e}")
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    auto_calibrate(device_num=1)
